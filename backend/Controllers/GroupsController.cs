@@ -1,3 +1,5 @@
+using Confluent.Kafka;
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using SplitExpenses.Api.Dtos;
 using SplitExpenses.Api.Services;
@@ -61,7 +63,24 @@ public class GroupsController : ControllerBase
         if (id is null) return Unauthorized(new { message = "Մուտք գործիր խմբի կոդով։" });
         try
         {
-            return Ok(new { id = await _groups.AddExpenseAsync(id.Value, request) });
+            var expenseId = await _groups.AddExpenseAsync(id.Value, request);
+            try
+            {
+                using var producer = new ProducerBuilder<Null, string>(new ProducerConfig
+                {
+                    BootstrapServers = Environment.GetEnvironmentVariable("KAFKA_SERVER") ?? "kafka:9092",
+                    MessageTimeoutMs = 5000
+                }).Build();
+                await producer.ProduceAsync("expenses", new Message<Null, string>
+                {
+                    Value = JsonSerializer.Serialize(new { expenseId, request.Amount })
+                });
+            }
+            catch (KafkaException ex)
+            {
+                Console.WriteLine($"Expense saved, Kafka delivery failed: {ex.Message}");
+            }
+            return Ok(new { id = expenseId });
         }
         catch (ArgumentException ex) { return BadRequest(new { message = ex.Message }); }
         catch (KeyNotFoundException ex) { return NotFound(new { message = ex.Message }); }

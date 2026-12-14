@@ -1,0 +1,326 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: splitexpenses
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: splitexpenses-config
+  namespace: splitexpenses
+data:
+  ASPNETCORE_URLS: http://+:8080
+  SQL_SERVER: sqlserver,1433
+  SQL_DATABASE: SplitExpensesDb
+  ACCEPT_EULA: "Y"
+  MSSQL_PID: Developer
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sqlserver-headless
+  namespace: splitexpenses
+spec:
+  clusterIP: None
+  selector:
+    app: sqlserver
+  ports:
+  - name: sql
+    port: 1433
+    targetPort: sql
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sqlserver
+  namespace: splitexpenses
+spec:
+  type: ClusterIP
+  selector:
+    app: sqlserver
+  ports:
+  - name: sql
+    port: 1433
+    targetPort: sql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: sqlserver
+  namespace: splitexpenses
+spec:
+  serviceName: sqlserver-headless
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sqlserver
+  template:
+    metadata:
+      labels:
+        app: sqlserver
+    spec:
+      securityContext:
+        fsGroup: 10001
+      initContainers:
+      - name: volume-permissions
+        image: busybox:1.37
+        command:
+        - sh
+        - -c
+        - chown 10001:0 /var/opt/mssql && chmod 770 /var/opt/mssql
+        securityContext:
+          runAsUser: 0
+        volumeMounts:
+        - name: data
+          mountPath: /var/opt/mssql
+      containers:
+      - name: sqlserver
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        ports:
+        - name: sql
+          containerPort: 1433
+        env:
+        - name: ACCEPT_EULA
+          valueFrom:
+            configMapKeyRef:
+              name: splitexpenses-config
+              key: ACCEPT_EULA
+        - name: MSSQL_PID
+          valueFrom:
+            configMapKeyRef:
+              name: splitexpenses-config
+              key: MSSQL_PID
+        - name: MSSQL_SA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: sqlserver-secret
+              key: sa-password
+        volumeMounts:
+        - name: data
+          mountPath: /var/opt/mssql
+        resources:
+          requests:
+            cpu: 500m
+            memory: 2Gi
+          limits:
+            cpu: '2'
+            memory: 3Gi
+        startupProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - 'tool=/opt/mssql-tools18/bin/sqlcmd
+
+              [ -x "$tool" ] || tool=/opt/mssql-tools/bin/sqlcmd
+
+              SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" "$tool" -S localhost -U sa -C -b
+              -Q ''SELECT 1'' -l 3 -t 3 >/dev/null
+
+              '
+          periodSeconds: 10
+          timeoutSeconds: 8
+          failureThreshold: 36
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - 'tool=/opt/mssql-tools18/bin/sqlcmd
+
+              [ -x "$tool" ] || tool=/opt/mssql-tools/bin/sqlcmd
+
+              SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" "$tool" -S localhost -U sa -C -b
+              -Q ''SELECT 1'' -l 3 -t 3 >/dev/null
+
+              '
+          periodSeconds: 10
+          timeoutSeconds: 8
+          failureThreshold: 3
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes:
+      - ReadWriteOnce
+      resources:
+        requests:
+          storage: 5Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: splitexpenses
+spec:
+  type: ClusterIP
+  selector:
+    app: backend
+  ports:
+  - name: http
+    port: 8080
+    targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: splitexpenses
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: backend
+  template:
+    metadata:
+      labels:
+        app: backend
+    spec:
+      containers:
+      - name: backend
+        image: splitexpenses-backend:lab5
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 8080
+        env:
+        - name: ASPNETCORE_URLS
+          value: http://+:8080
+        - name: MSSQL_SA_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: sqlserver-secret
+              key: sa-password
+        - name: ConnectionStrings__Default
+          value: Server=sqlserver,1433;Database=SplitExpensesDb;User Id=sa;Password=$(MSSQL_SA_PASSWORD);Encrypt=True;TrustServerCertificate=True
+        startupProbe:
+          httpGet:
+            path: /api/health
+            port: http
+          periodSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: http
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: splitexpenses
+spec:
+  type: NodePort
+  selector:
+    app: frontend
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: splitexpenses
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+    spec:
+      containers:
+      - name: frontend
+        image: splitexpenses-frontend:lab5
+        imagePullPolicy: Never
+        ports:
+        - name: http
+          containerPort: 80
+        readinessProbe:
+          httpGet:
+            path: /
+            port: http
+          periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: splitexpenses
+spec:
+  selector:
+    app: kafka
+  ports:
+  - port: 9092
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: splitexpenses
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      containers:
+      - name: kafka
+        image: apache/kafka:3.9.0
+        env:
+        - name: KAFKA_NODE_ID
+          value: '1'
+        - name: KAFKA_PROCESS_ROLES
+          value: broker,controller
+        - name: KAFKA_LISTENERS
+          value: PLAINTEXT://:9092,CONTROLLER://:9093
+        - name: KAFKA_ADVERTISED_LISTENERS
+          value: PLAINTEXT://kafka:9092
+        - name: KAFKA_CONTROLLER_LISTENER_NAMES
+          value: CONTROLLER
+        - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+          value: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+        - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+          value: 1@localhost:9093
+        - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+          value: '1'
+        - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+          value: '1'
+        - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+          value: '1'
+        - name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS
+          value: '0'
+        - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
+          value: 'true'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: consumer
+  namespace: splitexpenses
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: consumer
+  template:
+    metadata:
+      labels:
+        app: consumer
+    spec:
+      containers:
+      - name: consumer
+        image: splitexpenses-consumer:lab5
+        imagePullPolicy: Never
